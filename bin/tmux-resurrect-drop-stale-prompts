@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# tmux-resurrect hooks (set in ~/.tmux.conf) that keep stale prompts out of restored panes.
+#
+# Resurrect restores a pane as `cat <saved contents>; exec <shell>`. The saved contents end with
+# the prompt the shell was sitting at, so after every restore that dead prompt would sit above
+# the new shell's live one, and they would pile up one per restore. Before the archive is
+# unpacked (@resurrect-hook-pre-restore-all), this removes stale prompts from each saved pane,
+# by the rules in tmux-resurrect-drop-stale-prompts.awk (in ../lib from this script's real
+# path).
+#
+# Whether a pane's shell was waiting at its prompt: ~/.config/zsh/starship-bar.zsh marks its
+# pane (tmux option @zsh-prompt: a token that differs for each prompt, or "running"), and this
+# notes the marks when resurrect has saved the panes' list (--saved-layout:
+# @resurrect-hook-post-save-layout) and again when it has captured their contents and packed
+# them (--saved: @resurrect-hook-post-save-all), in pane_contents.prompts next to the archive.
+# A pane with the same prompt token both times was waiting at that prompt all along; one whose
+# mark changed counts as running a command. Otherwise it goes by the save file ("last", next to
+# the archive): zsh or bash as the pane's command, with no child process or only an
+# interactive shell of the same name (a script or a -c command is a command). Where zsh marked
+# its pane "running", only a bash can be at its prompt: one that zsh started, or that replaced
+# it (exec bash). Panes missing from it count as running a command. For a pane waiting at its
+# prompt, the notes also say what zle showed under the line being edited (a completion list,
+# Ctrl-R's search, a message): that goes with the prompt.
+#
+# Usage: tmux-resurrect-drop-stale-prompts [archive]   (default: resurrect's pane_contents.tar.gz)
+#        tmux-resurrect-drop-stale-prompts --saved-layout [file] | --saved
+# The archive gets a marker file, so running this again before the next save changes nothing;
+# if a save replaces the archive meanwhile, it starts again on the new one. On any failure the
+# archive is left as it was.
+set -euo pipefail
+shopt -s nullglob
+
+# the folder resurrect saves into: the same lookup as its helpers.sh (default_resurrect_dir,
+# resurrect_dir)
+resurrect_dir() {
+    local dir default
+    if [[ -d $HOME/.tmux/resurrect ]]; then default=$HOME/.tmux/resurrect
+    else default=${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect; fi
+    dir=$(tmux show -gqv @resurrect-dir 2>/dev/null || true)
+    [[ -n $dir ]] || dir=$default
+    sed "s,\$HOME,$HOME,g; s,\$HOSTNAME,$(hostname),g; s,\~,$HOME,g" <<< "$dir"
+}
+
+# What runs of this that were killed left behind: the files $1.<pid> and $1.<anything>.<pid> of
+# a process that is gone (/proc/<pid> also exists for another user's process: those stay).
+drop_leftovers() {
+    local f pid
+    for f in "$1".*; do
+        pid=${f##*.}
+        [[ $pid =~ ^[0-9]+$ && ! -e /proc/$pid ]] && rm -rf -- "$f"
+    done
+    return 0
+}
+
+# Each pane's mark, as lines of: pane-<session>:<window>.<pane> (resurrect's name for its
+# contents), the mark, the pane's width, its height, the cursor's row, and, where zsh waits at
+# its prompt, how many rows under the cursor's show something, up to the last one that does
+# (zle draws completion lists, Ctrl-R's search and messages under the line being edited; 0 for
+# other panes). Those rows come from one tmux call for all the panes: each pane's id after a
+# \x1f line, then its rows.
+marks() {
+    local panes id name mark width height row
+    local -a args=()
+    panes=$(tmux list-panes -a -F $'#{pane_id}\tpane-#{session_name}:#{window_index}.#{pane_index}\t#{@zsh-prompt}\t#{pane_width}\t#{pane_height}\t#{cursor_y}')
+    while IFS=$'\t' read -r id name mark width height row; do
+        [[ -n $mark && $mark != running ]] && (( row + 1 < height )) || continue
+        (( ${#args[@]} )) && args+=(';')
+        args+=(display -p -t "$id" $'\x1f#{pane_id}' ';' capture-pane -ep -t "$id" -S $((row + 1)) -E -)
+    done <<< "$panes"
+    { if (( ${#args[@]} )); then tmux "${args[@]}"; fi; printf '\036\n%s\n' "$panes"; } |
+        awk -F'\t' -v OFS='\t' '
+            $0 == "\036" { listing = 1; next }
+            !listing {
+                if (substr($0, 1, 1) == "\037") { id = substr($0, 2); n = 0; next }
+                n++
+                if ($0 != "") below[id] = n
+                next
+            }
+            $1 != "" { print $2, $3, $4, $5, $6, below[$1] + 0 }'
+}
+
+# The save hooks only take notes: whatever goes wrong, the save goes on (exit 0), and nothing
+# is printed (resurrect would show it).
+case ${1-} in
+--saved-layout)
+    exec 2>/dev/null
+    dir=$(resurrect_dir) || exit 0
+    drop_leftovers "$dir/prompt-marks.tmp"
+    { marks > "$dir/prompt-marks.tmp.$$" && mv -f -- "$dir/prompt-marks.tmp.$$" "$dir/prompt-marks"; } ||
+        rm -f -- "$dir/prompt-marks.tmp.$$"
+    exit 0 ;;
+--saved)
+    exec 2>/dev/null
+    dir=$(resurrect_dir) || exit 0
+    notes=$dir/pane_contents.prompts
+    drop_leftovers "$notes.tmp"
+    rm -f -- "$notes"
+    # For each pane marked either time: "prompt", "running" (both times) or "changed"; its width
+    # if the same both times, else 0; and if it was waiting at its prompt, the rows that showed
+    # something under its cursor's row if they, the pane's size and the cursor's row were the
+    # same both times, else 0.
+    if [[ -f $dir/prompt-marks && -f $dir/pane_contents.tar.gz ]] &&
+        { printf 'archive\t%s\n' "$(md5sum < "$dir/pane_contents.tar.gz")"
+          marks | awk -F'\t' -v OFS='\t' '
+              NR == FNR { first[$1] = $2; w[$1] = $3; screen[$1] = $4 OFS $5 OFS $6; next }
+              $2 != "" || first[$1] != "" {
+                  state = first[$1] != $2 ? "changed" : $2 == "running" ? "running" : "prompt"
+                  width = w[$1] == $3 ? $3 : 0
+                  same = state == "prompt" && width && screen[$1] == $4 OFS $5 OFS $6
+                  print $1, state, width, same ? $6 : 0
+              }' "$dir/prompt-marks" -
+        } > "$notes.tmp.$$"; then
+        mv -f -- "$notes.tmp.$$" "$notes"
+    fi
+    rm -f -- "$dir/prompt-marks" "$notes.tmp.$$"
+    exit 0 ;;
+esac
+
+archive=${1:-}
+[[ -n $archive ]] || archive=$(resurrect_dir)/pane_contents.tar.gz
+[[ -f $archive ]] || exit 0
+program=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../lib/tmux-resurrect-drop-stale-prompts.awk
+[[ -r $program ]] || { echo "${0##*/}: missing $program" >&2; exit 1; }
+save_file=$(dirname -- "$archive")/last
+notes=${archive%.tar.gz}.prompts
+marker=pane_contents/stale-prompts-dropped   # resurrect only reads the pane-* files
+
+# <archive>.tmp.<pid> (the new archive) and <archive>.tmp.d.<pid> (the unpacked one)
+drop_leftovers "$archive.tmp"
+tmp=$archive.tmp.d.$$
+new=$archive.tmp.$$
+trap 'rm -rf -- "$tmp" "$new"' EXIT
+rm -rf -- "$tmp" "$new"                      # an earlier run's, with this same pid
+mkdir -m 700 -- "$tmp"
+
+archive_md5() { md5sum < "$archive"; }
+save_id() { archive_md5; readlink -- "$save_file" || true; }
+
+# For each pane in the save file: its name, "prompt" if its shell was waiting at its prompt
+# when saved or "command", and where zsh marked it as waiting at that prompt, its width and the
+# rows that showed something under the cursor's row. $1: the archive's md5 (the notes count only
+# if they were taken for this archive).
+pane_states() {
+    local notes_used=/dev/null saved=/dev/null
+    [[ -r $notes && $(head -n 1 -- "$notes") == "archive"$'\t'"$1" ]] && notes_used=$notes
+    [[ -r $save_file ]] && saved=$save_file
+    awk -F'\t' -v OFS='\t' '
+        # by the save file: the pane'"'"'s command (field 10) and ":" followed by the command
+        # lines of the pane process'"'"'s children (11). running: zsh marked the pane as running a
+        # command, so only a bash can be at its prompt (with no children: one that replaced zsh)
+        function by_process(command, children, running,    shell, n, word, k) {
+            if (command !~ /^-?(zsh|bash)$/) return "command"
+            shell = command; sub(/^-/, "", shell)
+            n = split(substr(children, 2), word, " ")
+            if (n == 0) return running && shell != "bash" ? "command" : "prompt"
+            if (word[1] !~ "^(.*/)?-?" shell "$") return "command"
+            for (k = 2; k <= n; k++) if (word[k] !~ /^-/ || word[k] ~ /^-[^-]*[cs]/) return "command"
+            return running && shell != "bash" ? "command" : "prompt"
+        }
+        FILENAME == ARGV[1] { if (FNR > 1) { mark[$1] = $2; width[$1] = $3; below[$1] = $4 }; next }
+        $1 == "pane" {
+            name = "pane-" $2 ":" $3 "." $6
+            m = mark[name]
+            if (m == "prompt") print name, "prompt", width[name], below[name] + 0
+            else print name, m == "changed" ? "command" : by_process($10, $11, m == "running"), "", ""
+        }' "$notes_used" "$saved"
+}
+
+for attempt in 1 2 3; do
+    id=$(save_id)
+    rm -rf -- "$tmp/pane_contents"
+    if ! gzip -d < "$archive" | tar xf - -C "$tmp"; then
+        sleep 0.5
+        [[ $(save_id) != "$id" ]] && continue       # a save was writing it: again
+        exit 1                                      # unreadable, and nothing is writing it
+    fi
+    [[ -d $tmp/pane_contents ]] || exit 0
+    [[ -e $tmp/$marker ]] && exit 0
+
+    declare -A state=() width=() below=()
+    while IFS=$'\t' read -r name pane_state pane_width pane_below; do
+        state[$name]=$pane_state
+        width[$name]=$pane_width
+        below[$name]=$pane_below
+    done < <(pane_states "$(head -n 1 <<< "$id")")
+
+    for f in "$tmp"/pane_contents/pane-*; do
+        name=${f##*/}
+        LC_ALL=C CHECK_FILE=$tmp/check awk -v state="${state[$name]:-command}" \
+            -v width="${width[$name]:-0}" -v below="${below[$name]:-0}" -f "$program" -- "$f" > "$f.new"
+        mv -- "$f.new" "$f"
+    done
+    : > "$tmp/$marker"
+    rm -f -- "$tmp/check"
+
+    tar cf - -C "$tmp" ./pane_contents/ | gzip > "$new"
+    listing=$(gzip -d < "$new" | tar tf -)          # (a damaged one fails here)
+    [[ $'\n'$listing$'\n' == *$'\n'"./$marker"$'\n'* ]] || exit 1
+    chmod --reference="$archive" -- "$new"
+    [[ $(save_id) == "$id" ]] || continue           # a save replaced it meanwhile: again
+    mv -- "$new" "$archive"
+    exit 0
+done
+exit 1                                              # the archive kept changing or can't be read
