@@ -1,9 +1,10 @@
 # Starship prompt, shared by bash and zsh. Docs: https://starship.rs/config/
-# Layout of the original bash PS1 (~/.bashrc.bak-2026-10-25) as a powerline bar:
+# Layout of the bash PS1 in ~/.bashrc (bash's prompt when starship is missing) as a powerline
+# bar, without its user@host:
 #   ╭─> dir ▶ branch* ▶   (notched start, arrows between and at the end; * = uncommitted changes)
 # The notch is an arrow in colour 232 (#080808), the tmux pane background (window-style).
 #   ╰─❯❯❯          (the >>> pointer, now red after a failed command)
-# Segment backgrounds are the colours the old PS1 text rendered in (gnome-terminal Tango
+# Segment backgrounds are the colours that PS1's text renders in (gnome-terminal Tango
 # palette, bold is bright): path bold blue = bright-blue #729FCF; the branch red #CC0000 is
 # lifted to bright-red #EF2929 so black text reads on it too.
 # Text is 256-colour 16 (true black; palette "black" is #2E3436): 7.6:1 on the blue, 5.0:1 on
